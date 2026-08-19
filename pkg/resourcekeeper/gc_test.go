@@ -216,6 +216,11 @@ func TestResourceKeeperGarbageCollect(t *testing.T) {
 			Name: "comp-7",
 		},
 	}
+	// the application is at generation 5, so a resourcetracker for generation 5 has to
+	// exist before history resourcetrackers can be garbage collected. The managed
+	// resources stay in the generation-4 resourcetracker so the dependency-ordered
+	// deletion is still exercised below.
+	createRT(5)
 	rk = createRK(5, false, v1alpha1.OrderDependency, comps...)
 	rtMaps[3].SetDeletionTimestamp(&dt)
 	finished, _, err = rk.GarbageCollect(ctx, opts...)
@@ -231,8 +236,7 @@ func TestResourceKeeperGarbageCollect(t *testing.T) {
 	r.True(finished)
 
 	r.NoError(cli.Get(ctx, client.ObjectKeyFromObject(crRT), crRT))
-	// recreate rt, delete app, gc all
-	createRT(5)
+	// reuse rt5 created above, delete app, gc all
 	addConfigMapToRT(8, 5, 8)
 	addConfigMapToRT(9, 5, 8)
 	createRT(6)
