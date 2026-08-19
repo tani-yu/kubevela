@@ -214,7 +214,7 @@ func (h *gcHandler) Init() {
 	h.cache.registerResourceTrackers(rts...)
 }
 
-func (h *gcHandler) scan(ctx context.Context) (inactiveRTs []*v1beta1.ResourceTracker) {
+func (h *gcHandler) scan(ctx context.Context) (inactiveRTs []*v1beta1.ResourceTracker, err error) {
 	if h.app.GetDeletionTimestamp() != nil {
 		inactiveRTs = append(inactiveRTs, h._historyRTs...)
 		inactiveRTs = append(inactiveRTs, h._currentRT, h._rootRT, h._crRT)
@@ -222,7 +222,7 @@ func (h *gcHandler) scan(ctx context.Context) (inactiveRTs []*v1beta1.ResourceTr
 		if h.cfg.passive {
 			inactiveRTs = []*v1beta1.ResourceTracker{}
 			if rand.Float64() > MarkWithProbability { //nolint
-				return inactiveRTs
+				return inactiveRTs, nil
 			}
 			for _, rt := range h._historyRTs {
 				if rt != nil {
@@ -240,16 +240,39 @@ func (h *gcHandler) scan(ctx context.Context) (inactiveRTs []*v1beta1.ResourceTr
 				}
 			}
 		} else {
+			// Safety guard: in the non-passive mode every history ResourceTracker is
+			// unconditionally reclaimed, which is only safe when a ResourceTracker for the
+			// current generation already exists to take over the managed resources.
+			//
+			// When an application spec round-trips quickly (A -> B -> A), the workflow is
+			// judged as Finished because the ApplicationRevision and the spec hash are
+			// unchanged, so `apply-component` never runs and getCurrentRT is never called.
+			// No ResourceTracker is created for the new generation, while
+			// metadata.generation has already advanced, which reclassifies the only
+			// existing ResourceTracker as history. Sweeping it here would delete every
+			// resource the application manages while the application keeps reporting
+			// running/healthy.
+			//
+			// Preserve the resources and surface a visible GC failure instead, so the
+			// inconsistent state is reported rather than silently destroying resources.
+			if h._currentRT == nil && len(h._historyRTs) > 0 {
+				return nil, errors.Errorf("cannot garbage collect history resourcetrackers for application %s/%s: "+
+					"no resourcetracker found for the current generation (%d) while %d history resourcetracker(s) exist",
+					h.app.Namespace, h.app.Name, h.app.GetGeneration(), len(h._historyRTs))
+			}
 			inactiveRTs = h._historyRTs
 		}
 	}
-	return inactiveRTs
+	return inactiveRTs, nil
 }
 
 func (h *gcHandler) Mark(ctx context.Context) error {
 	cb := h.monitor("mark")
 	defer cb()
-	inactiveRTs := h.scan(ctx)
+	inactiveRTs, err := h.scan(ctx)
+	if err != nil {
+		return err
+	}
 	for _, rt := range inactiveRTs {
 		if rt != nil && rt.GetDeletionTimestamp() == nil {
 			if err := h.Client.Delete(ctx, rt); err != nil && !kerrors.IsNotFound(err) {

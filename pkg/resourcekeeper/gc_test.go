@@ -261,6 +261,111 @@ func TestResourceKeeperGarbageCollect(t *testing.T) {
 	r.True(finished)
 }
 
+// TestResourceKeeperGarbageCollectWithoutCurrentResourceTracker verifies that history
+// resourcetrackers are preserved (and a visible error is raised) when no resourcetracker
+// exists for the current application generation. This reproduces the `A -> B -> A` spec
+// round-trip, where the workflow is judged as Finished so no resourcetracker is created
+// for the new generation while metadata.generation has already advanced.
+func TestResourceKeeperGarbageCollectWithoutCurrentResourceTracker(t *testing.T) {
+	MarkWithProbability = 1.0
+	r := require.New(t)
+	cli := fake.NewClientBuilder().WithScheme(common.Scheme).Build()
+	ctx := context.Background()
+
+	rt := &v1beta1.ResourceTracker{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-v1", Labels: map[string]string{
+			oam.LabelAppName:      "app",
+			oam.LabelAppNamespace: "default",
+			oam.LabelAppUID:       "uid",
+		}, Finalizers: []string{resourcetracker.Finalizer}},
+		Spec: v1beta1.ResourceTrackerSpec{
+			Type:                  v1beta1.ResourceTrackerTypeVersioned,
+			ApplicationGeneration: 1,
+		},
+	}
+	r.NoError(cli.Create(ctx, rt))
+
+	cm := &unstructured.Unstructured{}
+	cm.SetName("cm-1")
+	cm.SetNamespace("default")
+	cm.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
+	cm.SetLabels(map[string]string{
+		oam.LabelAppComponent: "comp-1",
+		oam.LabelAppNamespace: "default",
+		oam.LabelAppName:      "app",
+	})
+	r.NoError(cli.Create(ctx, cm))
+	r.NoError(resourcetracker.RecordManifestsInResourceTracker(ctx, cli, rt, []*unstructured.Unstructured{cm}, true, false, ""))
+
+	createRK := func(gen int64, keepLegacy bool) *resourceKeeper {
+		_rk, err := NewResourceKeeper(ctx, cli, &v1beta1.Application{
+			ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default", UID: "uid", Generation: gen},
+		})
+		r.NoError(err)
+		rk := _rk.(*resourceKeeper)
+		rk.garbageCollectPolicy = &v1alpha1.GarbageCollectPolicySpec{KeepLegacyResource: keepLegacy}
+		return rk
+	}
+
+	checkPreserved := func() {
+		_rts := &v1beta1.ResourceTrackerList{}
+		r.NoError(cli.List(ctx, _rts))
+		r.Len(_rts.Items, 1)
+		r.Nil(_rts.Items[0].GetDeletionTimestamp())
+		o := &unstructured.Unstructured{}
+		o.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
+		r.NoError(cli.Get(ctx, client.ObjectKeyFromObject(cm), o))
+	}
+
+	opts := []GCOption{DisableLegacyGCOption{}}
+
+	// generation 1: the resourcetracker is the current one, nothing to collect
+	rk := createRK(1, false)
+	finished, _, err := rk.GarbageCollect(ctx, opts...)
+	r.NoError(err)
+	r.True(finished)
+	checkPreserved()
+
+	// generation 2: no resourcetracker exists for the current generation, so the only
+	// remaining resourcetracker got reclassified as history. It must not be collected
+	// and the failure has to be surfaced.
+	rk = createRK(2, false)
+	r.Nil(rk._currentRT)
+	r.Len(rk._historyRTs, 1)
+	_, _, err = rk.GarbageCollect(ctx, opts...)
+	r.Error(err)
+	r.Contains(err.Error(), "failed to mark inactive resourcetrackers")
+	r.Contains(err.Error(), "no resourcetracker found for the current generation")
+	checkPreserved()
+
+	// the guard must not affect the passive mode, which does its own per-resource check
+	rk = createRK(2, true)
+	finished, _, err = rk.GarbageCollect(ctx, opts...)
+	r.NoError(err)
+	r.True(finished)
+	checkPreserved()
+
+	// once a resourcetracker exists for the current generation, gc resumes as usual
+	rt2 := rt.DeepCopy()
+	rt2.ObjectMeta = metav1.ObjectMeta{Name: "app-v2", Labels: rt.GetLabels(), Finalizers: []string{resourcetracker.Finalizer}}
+	rt2.Spec.ApplicationGeneration = 2
+	rt2.Spec.ManagedResources = nil
+	r.NoError(cli.Create(ctx, rt2))
+
+	rk = createRK(2, false)
+	finished, _, err = rk.GarbageCollect(ctx, opts...)
+	r.NoError(err)
+	r.False(finished)
+	rk = createRK(2, false)
+	finished, _, err = rk.GarbageCollect(ctx, opts...)
+	r.NoError(err)
+	r.True(finished)
+	_rts := &v1beta1.ResourceTrackerList{}
+	r.NoError(cli.List(ctx, _rts))
+	r.Len(_rts.Items, 1)
+	r.Equal("app-v2", _rts.Items[0].GetName())
+}
+
 func TestCheckDependentComponent(t *testing.T) {
 	rk := &resourceKeeper{
 		app: &v1beta1.Application{
